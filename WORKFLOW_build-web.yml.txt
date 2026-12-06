@@ -1,0 +1,126 @@
+# Builds the browser version of The Last Encounter on every push to main.
+# Results:
+#   1. A downloadable web build zip (Actions tab > latest run > Artifacts > "web-build")
+#   2. A playable page on GitHub Pages (Settings > Pages > Source: "GitHub Actions")
+#   3. Optional: uploads to itch.io if you add the ITCH_GAME variable and BUTLER_API_KEY secret.
+name: Build web version
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: web-build
+  cancel-in-progress: true
+
+env:
+  GODOT_VERSION: "4.7.1"   # Change here if you move to another Godot version.
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Get the project
+        uses: actions/checkout@v4
+
+      - name: Cache Godot downloads
+        uses: actions/cache@v4
+        with:
+          path: ~/godot-dl
+          key: godot-${{ env.GODOT_VERSION }}
+
+      - name: Install Godot and web export templates
+        run: |
+          mkdir -p ~/godot-dl && cd ~/godot-dl
+          base="https://github.com/godotengine/godot/releases/download/${GODOT_VERSION}-stable"
+          [ -f godot.zip ] || curl -fsSL -o godot.zip "$base/Godot_v${GODOT_VERSION}-stable_linux.x86_64.zip"
+          [ -f templates.tpz ] || curl -fsSL -o templates.tpz "$base/Godot_v${GODOT_VERSION}-stable_export_templates.tpz"
+          unzip -o -q godot.zip -d /tmp/godot
+          sudo install -m 755 /tmp/godot/Godot_v${GODOT_VERSION}-stable_linux.x86_64 /usr/local/bin/godot
+          tpl=~/.local/share/godot/export_templates/${GODOT_VERSION}.stable
+          mkdir -p "$tpl"
+          unzip -o -q templates.tpz -d /tmp/tpl
+          cp /tmp/tpl/templates/web_* "$tpl"/
+          cp /tmp/tpl/templates/version.txt "$tpl"/
+          godot --version
+
+      - name: Stamp build number
+        run: |
+          printf 'class_name BuildInfo\nextends RefCounted\nconst LABEL := "Build #%s (%s)"\n' "$GITHUB_RUN_NUMBER" "${GITHUB_SHA::7}" > scripts/build_info.gd
+          cat scripts/build_info.gd
+
+      - name: Import assets (models, textures, grass)
+        run: |
+          # A fresh project can need more than one pass before every file is imported.
+          for pass in 1 2 3; do
+            echo "::group::Import pass $pass"
+            timeout 900 godot --headless --path . --import 2>&1 | tail -40 || true
+            echo "::endgroup::"
+          done
+          echo "Imported files:"; ls .godot/imported | sed 's/-[0-9a-f]*\..*//' | sort | uniq -c | sort -rn | head -40
+          # Fail loudly if key assets did not import, instead of shipping a white world.
+          missing=0
+          for f in er3_landing_suit.glb er3_core.glb house_in_the_woods.glb grass_varD_lod1.fbx \
+                   slope_in_the_forest_albedo.jpg grass_albedo_alpha.png; do
+            if ls .godot/imported | grep -q "^$f-"; then echo "ok  $f"; else echo "MISSING $f"; missing=1; fi
+          done
+          exit $missing
+
+      - name: Export web build
+        run: |
+          mkdir -p build/web
+          godot --headless --path . --export-release "Web" build/web/index.html 2>&1 | tail -60
+          test -f build/web/index.html
+          ls -la build/web
+          # The .pck holds the game's assets; a tiny one means they were left out.
+          size=$(stat -c %s build/web/index.pck); echo "index.pck: $((size/1024/1024)) MB"
+          test "$size" -gt 20000000
+          echo "Largest imported files:"; du -ah .godot/imported | sort -h | tail -25
+          if [ "$size" -gt 195000000 ]; then echo "::error::index.pck is over itch.io's 200 MB limit"; exit 1; fi
+
+      - name: Save web build (downloadable zip)
+        uses: actions/upload-artifact@v4
+        with:
+          name: web-build
+          path: build/web
+
+      - name: Prepare GitHub Pages
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: build/web
+
+  pages:
+    needs: build
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}
+    steps:
+      - name: Publish to GitHub Pages
+        id: deploy
+        uses: actions/deploy-pages@v4
+
+  itch:
+    # Runs only after you add a repository variable ITCH_GAME (e.g. yourname/the-last-encounter)
+    # and a secret BUTLER_API_KEY (from itch.io > Settings > API keys).
+    needs: build
+    if: ${{ vars.ITCH_GAME != '' }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: web-build
+          path: web
+      - name: Push to itch.io
+        env:
+          BUTLER_API_KEY: ${{ secrets.BUTLER_API_KEY }}
+        run: |
+          curl -fsSL -o butler.zip https://broth.itch.zone/butler/linux-amd64/LATEST/archive/default
+          unzip -q butler.zip -d butler && chmod +x butler/butler
+          ./butler/butler push web "${{ vars.ITCH_GAME }}:html5"
